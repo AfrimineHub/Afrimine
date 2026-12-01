@@ -616,18 +616,17 @@ namespace Afrimine.Api.Controllers.V1
 
         /// <summary>Create a booking/rental request for a machine (Buyer only)</summary>
         /// <remarks>
-        /// Initiates the equipment rental process. A PayScrow escrow transaction is created automatically
-        /// and a `paymentLink` is returned for the buyer to complete payment.
+        /// Sends a rental request to the supplier. No payment is taken yet: `paymentLink` is null and
+        /// `canPay` is false until the supplier approves.
         ///
         /// **Full booking flow:**
-        /// 1. Buyer creates booking → `paymentLink` returned
-        /// 2. Buyer pays via `paymentLink` on PayScrow
-        /// 3. PayScrow webhook fires → booking status changes to `Active`, supplier notified
-        /// 4. Supplier approves → `PUT /bookings/{id}/approve`
-        /// 5. Supplier dispatches machine → `POST /bookings/{id}/dispatch`
-        /// 6. Machine arrives on site → `POST /bookings/{id}/site-arrival` (Milestone 1: 20%)
-        /// 7. Day 5 daily check → Milestone 2 auto-released (40%)
-        /// 8. Lease complete → `POST /bookings/{id}/return-clearance` (Milestone 3: 40%)
+        /// 1. Buyer creates booking → status `Pending`, paymentStatus `AwaitingPayment`
+        /// 2. Supplier approves → `PUT /bookings/{id}/approve` → PayScrow transaction created, status `Approved`, `paymentLink` available (`canPay: true`)
+        /// 3. Buyer pays via `paymentLink` → paymentStatus `InEscrow` (status stays `Approved`)
+        /// 4. Supplier dispatches machine → `POST /bookings/{id}/dispatch` → status `Active` (requires payment)
+        /// 5. Machine arrives on site → `POST /bookings/{id}/site-arrival` (Milestone 1: 20%, requires payment)
+        /// 6. Day 5 daily check → Milestone 2 auto-released (40%, requires payment)
+        /// 7. Lease complete → `POST /bookings/{id}/return-clearance` (Milestone 3: 40%, requires payment)
         ///
         /// **LogisticsType values:**
         /// - `0` = SupplierOwned — supplier uses their own low-bed truck (default for equipment)
@@ -744,9 +743,10 @@ namespace Afrimine.Api.Controllers.V1
         /// <remarks>
         /// Supplier accepts the miner's rental request.
         /// The machine status changes to `Rented` so it cannot be double-booked.
-        /// The buyer should have already funded the PayScrow escrow before you approve.
+        /// Approval creates the PayScrow escrow transaction, so the buyer can pay from this point.
+        /// If PayScrow fails, the booking stays `Pending` and this returns `502`; try again.
         ///
-        /// After approving, dispatch the machine using `POST /bookings/{id}/dispatch`.
+        /// Once the buyer has paid (`paymentStatus: InEscrow`), dispatch the machine using `POST /bookings/{id}/dispatch`.
         /// </remarks>
         //[Authorize(Roles = Roles.Vendor)]
         [AllowAnonymous]
@@ -812,6 +812,10 @@ namespace Afrimine.Api.Controllers.V1
         /// <remarks>
         /// Confirms the machine has departed the yard heading to the mining site.
         /// Booking status changes to `Active`. Logistics status changes to `Dispatched`.
+        ///
+        /// Requires an `Approved` booking that the buyer has paid for. Returns `409` while
+        /// `paymentStatus` is `AwaitingPayment` or `Failed`. Site arrival, daily checks and
+        /// return clearance have the same payment rule.
         ///
         /// **Equipment bookings (SupplierOwned):**
         /// Supplier manages their own low-bed truck — no external call is made.

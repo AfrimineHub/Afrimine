@@ -234,6 +234,9 @@ namespace Afrimine.Migrations.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<string>("MinerPhone")
+                        .HasColumnType("text");
+
                     b.Property<decimal>("MobilizationFee")
                         .HasColumnType("numeric");
 
@@ -2167,35 +2170,35 @@ namespace Afrimine.Migrations.Migrations
                         new
                         {
                             Id = "feaf882e-49d1-4047-b8d6-79bb1217b526",
-                            ConcurrencyStamp = "11/26/2026 3:50:49 AM",
+                            ConcurrencyStamp = "12/1/2026 8:14:27 PM",
                             Name = "Vendor",
                             NormalizedName = "VENDOR"
                         },
                         new
                         {
                             Id = "feaf882e-49d1-4047-b8d6-79bb1217b527",
-                            ConcurrencyStamp = "11/26/2026 3:50:49 AM",
+                            ConcurrencyStamp = "12/1/2026 8:14:27 PM",
                             Name = "Buyer",
                             NormalizedName = "BUYER"
                         },
                         new
                         {
                             Id = "feaf882e-49d1-4047-b8d6-79bb1217b528",
-                            ConcurrencyStamp = "11/26/2026 3:50:49 AM",
+                            ConcurrencyStamp = "12/1/2026 8:14:27 PM",
                             Name = "Support",
                             NormalizedName = "SUPPORT"
                         },
                         new
                         {
                             Id = "feaf882e-49d1-4047-b8d6-79bb1217b529",
-                            ConcurrencyStamp = "11/26/2026 3:50:49 AM",
+                            ConcurrencyStamp = "12/1/2026 8:14:27 PM",
                             Name = "SuperAdmin",
                             NormalizedName = "SUPERADMIN"
                         },
                         new
                         {
                             Id = "feaf882e-49d1-4047-b8d6-79bb1217b530",
-                            ConcurrencyStamp = "11/26/2026 3:50:49 AM",
+                            ConcurrencyStamp = "12/1/2026 8:14:27 PM",
                             Name = "Investor",
                             NormalizedName = "INVESTOR"
                         });
