@@ -7,6 +7,7 @@ namespace Afrimine.Model.Entities
         public Guid AssetId { get; set; }
         public Asset Asset { get; set; } = null!;
         public string MinerId { get; set; } = string.Empty;
+        public string? MinerPhone { get; set; }   // needed by PayScrow when the payment link is created on approval
         public User Miner { get; set; } = null!;
         public Guid SupplierId { get; set; } = Guid.Empty;
         public SupplierProfile Supplier { get; set; } = null!;

@@ -26,6 +26,25 @@ namespace Afrimine.Services.BL.Implementation
             _ => string.Empty
         };
 
+        /// <summary>The buyer can pay only after the supplier approved and a payment link exists.</summary>
+        public static bool CanPay(Booking b) =>
+            b.PaymentStatus is BookingPaymentStatus.AwaitingPayment or BookingPaymentStatus.Failed
+            && b.Status == BookingStatus.Approved
+            && !string.IsNullOrWhiteSpace(b.PayscrowPaymentLink);
+
+        /// <summary>Message that also reflects where the booking is in the approval flow.</summary>
+        public static string Message(Booking b)
+        {
+            if (b.PaymentStatus == BookingPaymentStatus.AwaitingPayment)
+            {
+                if (b.Status == BookingStatus.Pending)
+                    return "Waiting for the supplier to approve this request. You can pay once it's approved.";
+                if (b.Status is BookingStatus.Declined or BookingStatus.Cancelled)
+                    return $"This booking was {b.Status.ToString().ToLowerInvariant()}. No payment is needed.";
+            }
+            return Message(b.PaymentStatus);
+        }
+
         public static int ReleasedMilestoneCount(Booking b) =>
             (b.Milestone1Status == MilestoneStatus.Released ? 1 : 0)
           + (b.Milestone2Status == MilestoneStatus.Released ? 1 : 0)

@@ -287,6 +287,7 @@ namespace Afrimine.Services.DTOs
             public string PaymentStatus { get; set; } = string.Empty;
             public string PaymentMessage { get; set; } = string.Empty;
             public bool IsPaid { get; set; }
+            public bool CanPay { get; set; }   // supplier approved, unpaid, payment link available
             public decimal? AmountPaid { get; set; }
             public DateTime? PaidAt { get; set; }
             public bool FundsFrozen { get; set; }
@@ -298,6 +299,7 @@ namespace Afrimine.Services.DTOs
             public string PaymentStatus { get; set; } = string.Empty;
             public string PaymentMessage { get; set; } = string.Empty;
             public bool IsPaid { get; set; }
+            public bool CanPay { get; set; }   // supplier approved, unpaid, payment link available
             public string BookingStatus { get; set; } = string.Empty;
             public string PayscrowStatus { get; set; } = string.Empty;
             public string? PayscrowTransactionNumber { get; set; }
