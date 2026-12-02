@@ -6,6 +6,8 @@ using Afrimine.Services.BL.Interfaces;
 using Afrimine.Services.DTOs;
 using Afrimine.Services.Responses;
 using Afrimine.Shared.Configs;
+using Afrimine.Shared.ExternalServices;
+using Afrimine.Shared.Helpers;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Options;
 using System.Text.Json;
@@ -460,58 +462,13 @@ namespace Afrimine.Services.BL.Implementation
             var milestone2 = Math.Round(supplierPayout * 0.40m, 2);
             var milestone3 = supplierPayout - milestone1 - milestone2;
 
-            var txRef = $"AFRIMINE-{Guid.NewGuid().ToString("N")[..12].ToUpperInvariant()}";
-
-            // Get supplier profile for display name only
-            var supplierProfile = await _equipment.GetSupplierProfileAsync(asset.SupplierId);
-
-            var payscrowRequest = new PayscrowCreateTransactionRequest
-            {
-                TransactionReference = txRef,
-                MerchantEmailAddress = supplierProfile?.BusinessEmail ?? string.Empty,
-                MerchantPhoneNo = supplierProfile?.BusinessPhone,
-                MerchantName = supplierProfile?.CompanyName ?? "Equipment Supplier",
-                CustomerEmailAddress = miner.Email!,
-                CustomerPhoneNo = request.MinerPhone,
-                CustomerName = miner.FullName,
-                CurrencyCode = request.Currency,
-                MerchantChargePercentage = 0,
-                ReturnUrl = _config.PayscrowReturnUrl,
-                WebhookNotificationUrl = _config.PayscrowWebhookUrl,
-                Items = new List<PayscrowItem>
-        {
-            new()
-            {
-                Name = $"{asset.Brand} {asset.Model} Rental",
-                Description = $"{totalDays} day(s) rental + mobilization",
-                Quantity = 1,
-                Price = total
-            }
-        }
-            };
-
-            // Settlement goes to YOUR escrow account, not the supplier
-            var charges = await _payscrow.CalculateChargesAsync(request.Currency, total, 0);
-            if (charges.Success)
-            {
-                payscrowRequest.SettlementAccounts = new List<PayscrowSettlementAccount>
-                {
-                    new()
-                    {
-                        BankCode = ESCROW_BANK_CODE,
-                        AccountNumber = ESCROW_ACCOUNT_NUMBER,
-                        AccountName = ESCROW_ACCOUNT_NAME,
-                        Amount = charges.TotalSettlementAmount
-                    }
-                };
-            }
-
-            var payscrowResult = await _payscrow.CreateTransactionAsync(payscrowRequest);
-
+            // No PayScrow transaction yet: the buyer can only pay after the supplier approves
+            // (see ApproveBookingAsync, which creates the payment link).
             var booking = new Booking
             {
                 AssetId = request.AssetId,
                 MinerId = minerId,
+                MinerPhone = request.MinerPhone,
                 SupplierId = asset.SupplierId,
                 StartDate = request.StartDate,
                 EndDate = request.EndDate,
@@ -529,9 +486,6 @@ namespace Afrimine.Services.BL.Implementation
                 Milestone1Amount = milestone1,
                 Milestone2Amount = milestone2,
                 Milestone3Amount = milestone3,
-                PayscrowTransactionReference = txRef,
-                PayscrowTransactionNumber = payscrowResult.TransactionNumber,
-                PayscrowPaymentLink = payscrowResult.PaymentLink,
                 PayscrowStatus = PayscrowTransactionStatus.Pending,
                 LogisticsType = request.LogisticsType
             };
@@ -539,14 +493,96 @@ namespace Afrimine.Services.BL.Implementation
             await _equipment.CreateBookingAsync(booking);
             await _repository.SaveAsync();
 
-            var dto = MapToBookingDto(booking);
-            dto.PaymentLink = payscrowResult.Success ? payscrowResult.PaymentLink : null;
+            return ApiResponse<BookingResponseDto>.Ok(MapToBookingDto(booking), 201,
+                "Booking request sent to the supplier. You can pay once they approve it.");
+        }
 
-            if (!payscrowResult.Success)
-                return ApiResponse<BookingResponseDto>.Ok(dto, 201,
-                    $"Booking created but payment link generation failed: {payscrowResult.Error}. Contact support.");
+        /// <summary>
+        /// Creates the PayScrow escrow transaction for an approved booking and stores the payment link.
+        /// Returns null on success, or PayScrow's error message.
+        /// </summary>
+        private async Task<string?> CreatePayscrowTransactionAsync(Booking booking)
+        {
+            var miner = booking.Miner ?? await _userManager.FindByIdAsync(booking.MinerId);
+            if (miner is null) return "Buyer account not found.";
+            var asset = booking.Asset ?? await _equipment.GetAssetAsync(booking.AssetId);
+            if (asset is null) return "Asset not found.";
+            var supplierProfile = await _equipment.GetSupplierProfileAsync(booking.SupplierId);
+            var currency = booking.Currency ?? "NGN";
 
-            return ApiResponse<BookingResponseDto>.Ok(dto, 201, "Booking created. Share payment link with miner.");
+            // New reference per attempt, so a retry after a failed call isn't rejected as a duplicate.
+            var txRef = $"AFRIMINE-{Guid.NewGuid().ToString("N")[..12].ToUpperInvariant()}";
+
+            var payscrowRequest = new PayscrowCreateTransactionRequest
+            {
+                TransactionReference = txRef,
+                MerchantEmailAddress = supplierProfile?.BusinessEmail ?? string.Empty,
+                MerchantPhoneNo = supplierProfile?.BusinessPhone,
+                MerchantName = supplierProfile?.CompanyName ?? "Equipment Supplier",
+                CustomerEmailAddress = miner.Email!,
+                CustomerPhoneNo = booking.MinerPhone ?? miner.PhoneNumber,
+                CustomerName = miner.FullName,
+                CurrencyCode = currency,
+                MerchantChargePercentage = 0,
+                ReturnUrl = _config.PayscrowReturnUrl,
+                WebhookNotificationUrl = _config.PayscrowWebhookUrl,
+                Items = new List<PayscrowItem>
+                {
+                    new()
+                    {
+                        Name = $"{asset.Brand} {asset.Model} Rental",
+                        Description = $"{booking.TotalDays} day(s) rental + mobilization",
+                        Quantity = 1,
+                        Price = booking.TotalAmount
+                    }
+                }
+            };
+
+            // Settlement goes to the platform escrow account, not the supplier
+            var charges = await _payscrow.CalculateChargesAsync(currency, booking.TotalAmount, 0);
+            if (charges.Success)
+            {
+                payscrowRequest.SettlementAccounts = new List<PayscrowSettlementAccount>
+                {
+                    new()
+                    {
+                        BankCode = ESCROW_BANK_CODE,
+                        AccountNumber = ESCROW_ACCOUNT_NUMBER,
+                        AccountName = ESCROW_ACCOUNT_NAME,
+                        Amount = charges.TotalSettlementAmount
+                    }
+                };
+            }
+
+            var result = await _payscrow.CreateTransactionAsync(payscrowRequest);
+            if (!result.Success) return result.Error ?? "PayScrow did not create the transaction.";
+
+            booking.PayscrowTransactionReference = txRef;
+            booking.PayscrowTransactionNumber = result.TransactionNumber;
+            booking.PayscrowPaymentLink = result.PaymentLink;
+            booking.PayscrowStatus = PayscrowTransactionStatus.Pending;
+            booking.PaymentStatus = BookingPaymentStatus.AwaitingPayment;
+            booking.PaymentStatusUpdatedAt = DateTime.UtcNow;
+            return null;
+        }
+
+        /// <summary>
+        /// Lifecycle steps after approval move money or equipment, so they need a paid booking.
+        /// Checks PayScrow first in case the payment webhook hasn't reached us yet.
+        /// </summary>
+        private async Task<ApiResponse<string>?> RequirePaidAsync(Booking booking, string action)
+        {
+            if (await SyncPaymentStatusFromPayscrowAsync(booking))
+                await _repository.SaveAsync();
+
+            return booking.PaymentStatus switch
+            {
+                BookingPaymentStatus.AwaitingPayment or BookingPaymentStatus.Failed =>
+                    ApiResponse<string>.Fail($"The buyer hasn't paid for this booking yet. You can {action} once payment is confirmed.", 409),
+                BookingPaymentStatus.RefundPending or BookingPaymentStatus.Refunded =>
+                    ApiResponse<string>.Fail($"This booking's payment is being refunded to the buyer, so you can't {action}.", 409),
+                _ => null
+            };
         }
 
         public async Task<ApiResponse<IEnumerable<BookingResponseDto>>> GetBookingsAsync(
@@ -555,6 +591,11 @@ namespace Afrimine.Services.BL.Implementation
             BookingStatus? statusEnum = null;
             if (!string.IsNullOrWhiteSpace(status) && Enum.TryParse<BookingStatus>(status, true, out var s))
                 statusEnum = s;
+
+            // Pick up payments whose webhook never reached us (as buyer or as supplier).
+            await SyncAwaitingBookingsAsync(null, userId);
+            if (Guid.TryParse(userId, out var asSupplier))
+                await SyncAwaitingBookingsAsync(asSupplier, null);
 
             var bookings = await _equipment.GetBookingsAsync(userId, statusEnum);
             return ApiResponse<IEnumerable<BookingResponseDto>>.Ok(bookings.Select(MapToBookingDto));
@@ -568,6 +609,9 @@ namespace Afrimine.Services.BL.Implementation
             if (booking.MinerId != userId && booking.SupplierId != supplierId)
                 return ApiResponse<BookingDetailDto>.Fail("Access denied.", 403);
 
+            if (await SyncPaymentStatusFromPayscrowAsync(booking))
+                await _repository.SaveAsync();
+
             return ApiResponse<BookingDetailDto>.Ok(MapToBookingDetailDto(booking));
         }
 
@@ -578,6 +622,16 @@ namespace Afrimine.Services.BL.Implementation
             if (booking.SupplierId != supplierId) return ApiResponse<BookingResponseDto>.Fail("Access denied.", 403);
             if (booking.Status != BookingStatus.Pending)
                 return ApiResponse<BookingResponseDto>.Fail("Booking is not in pending state.", 409);
+
+            // Approval opens payment: create the PayScrow transaction now. Bookings made before
+            // this flow already have one, so they keep it.
+            if (string.IsNullOrWhiteSpace(booking.PayscrowTransactionNumber))
+            {
+                var error = await CreatePayscrowTransactionAsync(booking);
+                if (error is not null)
+                    return ApiResponse<BookingResponseDto>.Fail(
+                        $"Couldn't create the payment link, so the booking was not approved: {error}. Please try again.", 502);
+            }
 
             booking.Status = BookingStatus.Approved;
             booking.UpdatedAt = DateTime.UtcNow;
@@ -592,7 +646,8 @@ namespace Afrimine.Services.BL.Implementation
             }
 
             await _repository.SaveAsync();
-            return ApiResponse<BookingResponseDto>.Ok(MapToBookingDto(booking));
+            return ApiResponse<BookingResponseDto>.Ok(MapToBookingDto(booking), 200,
+                "Booking approved. The buyer can now pay.");
         }
 
         public async Task<ApiResponse<string>> DeclineBookingAsync(
@@ -601,11 +656,30 @@ namespace Afrimine.Services.BL.Implementation
             var booking = await _equipment.GetBookingDetailAsync(bookingId);
             if (booking is null) return ApiResponse<string>.Fail("Booking not found.", 404);
             if (booking.SupplierId != supplierId) return ApiResponse<string>.Fail("Access denied.", 403);
+            if (booking.Status is not (BookingStatus.Pending or BookingStatus.Approved))
+                return ApiResponse<string>.Fail($"A booking that is {booking.Status} can't be declined.", 409);
 
+            if (await SyncPaymentStatusFromPayscrowAsync(booking))
+                await _repository.SaveAsync();
+            if (BookingPaymentStatusHelper.IsPaid(booking.PaymentStatus))
+                return ApiResponse<string>.Fail("The buyer has already paid for this booking. Raise a dispute so the buyer can be refunded.", 409);
+
+            var wasApproved = booking.Status == BookingStatus.Approved;
             booking.Status = BookingStatus.Declined;
             booking.DeclineReason = request.Reason;
             booking.UpdatedAt = DateTime.UtcNow;
             _equipment.UpdateBooking(booking);
+
+            // Approval marked the machine Rented; free it again.
+            if (wasApproved)
+            {
+                var asset = await _equipment.GetAssetAsync(booking.AssetId);
+                if (asset is not null && asset.Status == AssetStatus.Rented)
+                {
+                    asset.Status = AssetStatus.Available;
+                    _equipment.UpdateAsset(asset);
+                }
+            }
             await _repository.SaveAsync();
 
             return ApiResponse<string>.Ok("Booking declined.");
@@ -619,6 +693,7 @@ namespace Afrimine.Services.BL.Implementation
             if (booking.SupplierId != supplierId) return ApiResponse<string>.Fail("Access denied.", 403);
             if (booking.Status != BookingStatus.Approved)
                 return ApiResponse<string>.Fail("Booking must be approved before dispatch.", 409);
+            if (await RequirePaidAsync(booking, "dispatch the machine") is { } unpaid) return unpaid;
 
             booking.LogisticsStatus = LogisticsStatus.Dispatched;
             booking.Status = BookingStatus.Active;
@@ -701,6 +776,9 @@ namespace Afrimine.Services.BL.Implementation
 
             if (booking.SupplierId != supplierId)
                 return ApiResponse<string>.Fail("Access denied.", 403);
+            if (await RequirePaidAsync(booking, "confirm site arrival") is { } unpaid) return unpaid;
+            if (booking.Milestone1Status == MilestoneStatus.Released)
+                return ApiResponse<string>.Fail("Site arrival was already confirmed; Milestone 1 has been released.", 409);
 
             booking.LogisticsStatus = LogisticsStatus.Arrived;
             booking.Milestone1Status = MilestoneStatus.Pending;
@@ -719,6 +797,9 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
         {
             var booking = await _equipment.GetBookingDetailAsync(bookingId);
             if (booking is null) return ApiResponse<string>.Fail("Booking not found.", 404);
+            if (booking.SupplierId != supplierId)
+                return ApiResponse<string>.Fail("Access denied.", 403);
+            if (await RequirePaidAsync(booking, "submit daily checks") is { } unpaid) return unpaid;
 
             await _equipment.AddDailyCheckAsync(new DailyCheck
             {
@@ -777,6 +858,9 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
             var supplierId = Guid.Parse(userId);
             if (booking.SupplierId != supplierId && booking.MinerId != userId)
                 return ApiResponse<string>.Fail("Access denied.", 403);
+            if (await RequirePaidAsync(booking, "confirm return clearance") is { } unpaid) return unpaid;
+            if (booking.Milestone3Status == MilestoneStatus.Released)
+                return ApiResponse<string>.Fail("Return clearance was already confirmed; Milestone 3 has been released.", 409);
 
             booking.Status = BookingStatus.Completed;
             booking.LogisticsStatus = LogisticsStatus.Returned;
@@ -844,6 +928,12 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
             booking.FundsFrozen = true;
             booking.FundsFrozenAt = DateTime.UtcNow;
             booking.FundsFrozenReason = "Dispute opened";
+            if (BookingPaymentStatusHelper.IsPaid(booking.PaymentStatus)
+                && booking.PaymentStatus is not (BookingPaymentStatus.Refunded or BookingPaymentStatus.RefundPending))
+            {
+                booking.PaymentStatus = BookingPaymentStatus.Disputed;
+                booking.PaymentStatusUpdatedAt = DateTime.UtcNow;
+            }
             _equipment.UpdateBooking(booking);
 
             await _equipment.AddDisputeAsync(dispute);
@@ -867,8 +957,7 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
         // ── Wallet ────────────────────────────────────────────────────────────
         public async Task<ApiResponse<WalletBalanceDto>> GetWalletBalanceAsync(Guid supplierId)
         {
-            var wallet = await _equipment.GetWalletAsync(supplierId);
-            if (wallet is null) return ApiResponse<WalletBalanceDto>.Fail("Wallet not found.", 404);
+            var wallet = await GetReconciledWalletAsync(supplierId);
 
             return ApiResponse<WalletBalanceDto>.Ok(new WalletBalanceDto
             {
@@ -878,21 +967,134 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
             });
         }
 
-        public async Task<ApiResponse<string>> RequestWithdrawalAsync(Guid supplierId, WithdrawalRequestDto request)
+        // ── Withdrawal 2FA (email OTP) ────────────────────────────────────────
+        private const int WithdrawalOtpExpiryMinutes = 5;
+        private const int WithdrawalOtpMaxAttempts = 5;
+        private static readonly TimeSpan WithdrawalOtpResendCooldown = TimeSpan.FromSeconds(60);
+
+        // Binds a code to one exact amount + currency, so a code issued for 1,000 can't confirm 1,000,000.
+        private string WithdrawalBindingHash(Guid supplierId, decimal amount, string? currency) =>
+            TokenHelpers.HashToken(
+                $"{supplierId}|{amount.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)}|{(currency ?? "NGN").Trim().ToUpperInvariant()}",
+                _config.JwtKey);
+
+        private static bool HashesEqual(string? a, string? b) =>
+            a is not null && b is not null &&
+            System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+                System.Text.Encoding.UTF8.GetBytes(a), System.Text.Encoding.UTF8.GetBytes(b));
+
+        private static string MaskEmail(string email)
+        {
+            var at = email.IndexOf('@');
+            if (at <= 1) return email;
+            return $"{email[0]}{new string('*', Math.Max(1, at - 2))}{email[at - 1]}{email[at..]}";
+        }
+
+        private async Task<(decimal Withdrawable, decimal Frozen, SupplierWallet? Wallet)> GetWithdrawableAsync(Guid supplierId)
         {
             var wallet = await _equipment.GetWalletAsync(supplierId);
-            if (wallet is null) return ApiResponse<string>.Fail("Wallet not found.", 404);
+            if (wallet is null) return (0, 0, null);
+            var frozen = Math.Min(await _equipment.GetFrozenAmountAsync(supplierId), wallet.AvailableBalance);
+            return (wallet.AvailableBalance - frozen, frozen, wallet);
+        }
 
-            var frozenAmount = Math.Min(await _equipment.GetFrozenAmountAsync(supplierId), wallet.AvailableBalance);
-            var withdrawable = wallet.AvailableBalance - frozenAmount;
-
-            if (withdrawable < request.Amount) 
-                return ApiResponse<string>.Fail(
-                    frozenAmount > 0
-                        ? $"Insufficient withdrawable balance — {wallet.Currency} {frozenAmount:N0} is frozen pending an open dispute."
+        private static ApiResponse<T>? CheckWithdrawable<T>(decimal amount, decimal withdrawable, decimal frozen, SupplierWallet? wallet)
+        {
+            if (amount <= 0) return ApiResponse<T>.Fail("Amount must be greater than zero.", 400);
+            if (wallet is null) return ApiResponse<T>.Fail("Wallet not found.", 404);
+            if (withdrawable < amount)
+                return ApiResponse<T>.Fail(
+                    frozen > 0
+                        ? $"Insufficient withdrawable balance — {wallet.Currency} {frozen:N0} is frozen pending an open dispute."
                         : "Insufficient balance.", 400);
+            return null;
+        }
 
-            wallet.AvailableBalance -= request.Amount;
+        public async Task<ApiResponse<WithdrawalOtpResponseDto>> RequestWithdrawalOtpAsync(Guid supplierId, WithdrawalOtpRequestDto request)
+        {
+            var (withdrawable, frozen, wallet) = await GetWithdrawableAsync(supplierId);
+            var invalid = CheckWithdrawable<WithdrawalOtpResponseDto>(request.Amount, withdrawable, frozen, wallet);
+            if (invalid is not null) return invalid;
+
+            var user = await _userManager.FindByIdAsync(supplierId.ToString());
+            if (user is null || string.IsNullOrWhiteSpace(user.Email))
+                return ApiResponse<WithdrawalOtpResponseDto>.Fail("User not found.", 404);
+
+            var existing = await _repository.Otp.GetOtpByUser(user.Id, EToken.Withdrawal);
+            if (existing is not null)
+            {
+                var wait = existing.CreatedAt + WithdrawalOtpResendCooldown - DateTime.UtcNow;
+                if (wait > TimeSpan.Zero)
+                    return ApiResponse<WithdrawalOtpResponseDto>.Fail(
+                        $"Please wait {Math.Ceiling(wait.TotalSeconds)} seconds before requesting another code.", 429);
+                _repository.Otp.DeleteToken(existing);   // only the latest code is ever valid
+            }
+
+            var otp = TokenHelpers.GenerateOtp();
+            var entry = ObjectsInitializer.InitializeOtpEntry(
+                user.Id,
+                TokenHelpers.HashToken(otp, _config.JwtKey),
+                EToken.Withdrawal,
+                WithdrawalOtpExpiryMinutes,
+                tokenHash: WithdrawalBindingHash(supplierId, request.Amount, request.Currency));
+
+            await _repository.Otp.CreateToken(entry);
+            await _repository.SaveAsync();
+
+            var amountText = $"{(request.Currency ?? "NGN").ToUpperInvariant()} {request.Amount:N2}";
+            var html = GetEmailTemplate.GetWithdrawalOtpTemplate(otp, amountText);
+            Notifications.SendEmail(user.Email, "Confirm your withdrawal", html, html);
+
+            return ApiResponse<WithdrawalOtpResponseDto>.Ok(new WithdrawalOtpResponseDto
+            {
+                SentTo = MaskEmail(user.Email),
+                ExpiresAt = entry.ExpiresAt
+            }, 200, "Verification code sent to your email.");
+        }
+
+        public async Task<ApiResponse<string>> RequestWithdrawalAsync(Guid supplierId, WithdrawalRequestDto request)
+        {
+            var (withdrawable, frozenAmount, wallet) = await GetWithdrawableAsync(supplierId);
+            var invalid = CheckWithdrawable<string>(request.Amount, withdrawable, frozenAmount, wallet);
+            if (invalid is not null) return invalid;
+
+            // ── Verify the withdrawal OTP ──
+            var userId = supplierId.ToString();
+            var otpEntry = await _repository.Otp.GetOtpByUser(userId, EToken.Withdrawal);
+            if (otpEntry is null)
+                return ApiResponse<string>.Fail("Verification code required. Request one with POST wallet/withdrawal/otp.", 400);
+
+            if (otpEntry.ExpiresAt < DateTime.UtcNow || otpEntry.Attempts >= WithdrawalOtpMaxAttempts)
+            {
+                _repository.Otp.DeleteToken(otpEntry);
+                await _repository.SaveAsync();
+                return ApiResponse<string>.Fail("Verification code expired. Please request a new one.", 400);
+            }
+
+            var codeOk = !string.IsNullOrWhiteSpace(request.Otp)
+                && HashesEqual(otpEntry.OtpHash, TokenHelpers.HashToken(request.Otp.Trim(), _config.JwtKey));
+            var bindingOk = HashesEqual(otpEntry.TokenHash, WithdrawalBindingHash(supplierId, request.Amount, request.Currency));
+
+            if (!codeOk || !bindingOk)
+            {
+                otpEntry.Attempts++;
+                var remaining = WithdrawalOtpMaxAttempts - otpEntry.Attempts;
+                if (remaining <= 0) _repository.Otp.DeleteToken(otpEntry);
+                else _repository.Otp.UpdateToken(otpEntry);
+                await _repository.SaveAsync();
+
+                if (remaining <= 0)
+                    return ApiResponse<string>.Fail("Too many invalid attempts. Please request a new code.", 400);
+                return ApiResponse<string>.Fail(
+                    codeOk
+                        ? $"This code was issued for a different amount. {remaining} attempt(s) left."
+                        : $"Invalid verification code. {remaining} attempt(s) left.", 400);
+            }
+
+            // Consumed in the same save as the debit, so the code can't be replayed.
+            _repository.Otp.DeleteToken(otpEntry);
+
+            wallet!.AvailableBalance -= request.Amount;
             _equipment.UpdateWallet(wallet);
 
             await _equipment.AddWalletTransactionAsync(new WalletTransaction
@@ -914,6 +1116,16 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
             });
 
             await _repository.SaveAsync();
+
+            var user = await _userManager.FindByIdAsync(userId);
+            if (!string.IsNullOrWhiteSpace(user?.Email))
+            {
+                var amountText = System.Net.WebUtility.HtmlEncode($"{(request.Currency ?? "NGN").ToUpperInvariant()} {request.Amount:N2}");
+                var html = $"<p>A withdrawal of <strong>{amountText}</strong> was requested from your Afrimine wallet on {DateTime.UtcNow:dd MMM yyyy HH:mm} UTC.</p>"
+                         + "<p>It will be processed within 24–48 hours. If this wasn't you, contact support immediately and change your password.</p>";
+                Notifications.SendEmail(user.Email, "Withdrawal requested", html, html);
+            }
+
             return ApiResponse<string>.Ok("Withdrawal request submitted. Processing within 24-48 hours.");
         }
 
@@ -937,7 +1149,7 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
         {
             var totalMachines = await _equipment.CountAssetsAsync(supplierId);
             var activeLeases = await _equipment.CountActiveBookingsAsync(supplierId);
-            var wallet = await _equipment.GetWalletAsync(supplierId);
+            var wallet = await GetReconciledWalletAsync(supplierId);
 
             return ApiResponse<SupplierDashboardStatsDto>.Ok(new SupplierDashboardStatsDto
             {
@@ -984,36 +1196,196 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
         // ── Webhook handler ───────────────────────────────────────────────────
         public async Task HandlePayscrowWebhookAsync(PayscrowWebhookPayload payload)
         {
-            var booking = await _equipment.GetBookingByPayscrowRefAsync(payload.ExternalReference);
+            Booking? booking = null;
+            if (!string.IsNullOrWhiteSpace(payload.ExternalReference))
+                booking = await _equipment.GetBookingByPayscrowRefAsync(payload.ExternalReference);
+            if (booking is null && !string.IsNullOrWhiteSpace(payload.TransactionNumber))
+                booking = await _equipment.GetBookingByPayscrowTransactionNumberAsync(payload.TransactionNumber);
             if (booking is null) return;
 
-            if (payload.PaymentStatus == "Paid" && payload.EscrowStatus == "InEscrow")
-            {
+            var paymentStatus = BookingPaymentStatusHelper.Normalize(payload.PaymentStatus);
+            var escrowStatus = BookingPaymentStatusHelper.Normalize(payload.EscrowStatus);
+            var status = BookingPaymentStatusHelper.Normalize(payload.Status);
+
+            if (!string.IsNullOrWhiteSpace(payload.TransactionId))
                 booking.PayscrowTransactionId = payload.TransactionId;
-                booking.PayscrowStatus = PayscrowTransactionStatus.InProgress;
-                booking.Status = BookingStatus.Active;
-                booking.UpdatedAt = DateTime.UtcNow;
+            if (string.IsNullOrWhiteSpace(booking.PayscrowTransactionNumber) && !string.IsNullOrWhiteSpace(payload.TransactionNumber))
+                booking.PayscrowTransactionNumber = payload.TransactionNumber;
 
-                // Add to supplier pending wallet balance
-                var wallet = await _equipment.GetWalletAsync(booking.SupplierId);
-                if (wallet is not null)
-                {
-                    wallet.PendingBalance += booking.SupplierPayout;
-                    _equipment.UpdateWallet(wallet);
-                    await _equipment.AddWalletTransactionAsync(new WalletTransaction
-                    {
-                        WalletId = wallet.Id,
-                        Type = "credit",
-                        Amount = booking.SupplierPayout,
-                        Description = $"Escrow locked for booking {booking.Id}",
-                        Reference = payload.TransactionNumber,
-                        Currency = booking.Currency ?? "NGN"
-                    });
-                }
+            decimal? amountPaid = decimal.TryParse(payload.AmountPaid, System.Globalization.NumberStyles.Any,
+                System.Globalization.CultureInfo.InvariantCulture, out var amt) ? amt : null;
 
-                _equipment.UpdateBooking(booking);
-                await _repository.SaveAsync();
+            var changed = true;
+            if (escrowStatus is "indispute" or "disputed")
+            {
+                await ApplyPaymentConfirmedAsync(booking, amountPaid, payload.TransactionNumber);
+                booking.PaymentStatus = BookingPaymentStatus.Disputed;
+                booking.PaymentStatusUpdatedAt = DateTime.UtcNow;
             }
+            else if (escrowStatus is "refunded" || paymentStatus is "refunded")
+            {
+                booking.PaymentStatus = BookingPaymentStatus.Refunded;
+                booking.PaymentStatusUpdatedAt = DateTime.UtcNow;
+            }
+            else if (paymentStatus is "paid" or "successful" or "success" or "completed" || escrowStatus is "inescrow")
+            {
+                await ApplyPaymentConfirmedAsync(booking, amountPaid, payload.TransactionNumber);
+            }
+            else if (paymentStatus is "failed" or "cancelled" or "canceled" or "expired"
+                     || status is "terminated" or "cancelled" or "canceled" or "failed")
+            {
+                if (!BookingPaymentStatusHelper.IsPaid(booking.PaymentStatus))
+                {
+                    booking.PaymentStatus = BookingPaymentStatus.Failed;
+                    booking.PayscrowStatus = PayscrowTransactionStatus.Terminated;
+                    booking.PaymentStatusUpdatedAt = DateTime.UtcNow;
+                }
+            }
+            else changed = false;
+
+            if (!changed && string.IsNullOrWhiteSpace(payload.TransactionId)) return;
+
+            booking.UpdatedAt = DateTime.UtcNow;
+            _equipment.UpdateBooking(booking);
+            await _repository.SaveAsync();
+        }
+
+        public async Task<ApiResponse<BookingPaymentStatusDto>> GetBookingPaymentStatusAsync(string userId, Guid bookingId)
+        {
+            var booking = await _equipment.GetBookingDetailAsync(bookingId);
+            if (booking is null) return ApiResponse<BookingPaymentStatusDto>.Fail("Booking not found.", 404);
+            if (booking.MinerId != userId && booking.SupplierId.ToString() != userId)
+                return ApiResponse<BookingPaymentStatusDto>.Fail("Access denied.", 403);
+
+            if (await SyncPaymentStatusFromPayscrowAsync(booking))
+                await _repository.SaveAsync();
+
+            return ApiResponse<BookingPaymentStatusDto>.Ok(new BookingPaymentStatusDto
+            {
+                BookingId = booking.Id,
+                PaymentStatus = booking.PaymentStatus.ToString(),
+                PaymentMessage = BookingPaymentStatusHelper.Message(booking),
+                IsPaid = BookingPaymentStatusHelper.IsPaid(booking.PaymentStatus),
+                BookingStatus = booking.Status.ToString(),
+                PayscrowStatus = booking.PayscrowStatus.ToString(),
+                PayscrowTransactionNumber = booking.PayscrowTransactionNumber,
+                PaymentLink = BookingPaymentStatusHelper.CanPay(booking) ? booking.PayscrowPaymentLink : null,
+                CanPay = BookingPaymentStatusHelper.CanPay(booking),
+                TotalAmount = booking.TotalAmount,
+                AmountPaid = booking.AmountPaid,
+                PaidAt = booking.PaidAt,
+                FundsFrozen = booking.FundsFrozen,
+                Currency = booking.Currency ?? "NGN",
+                UpdatedAt = booking.PaymentStatusUpdatedAt
+            });
+        }
+
+        /// <summary>
+        /// Marks a booking as paid (in escrow) and credits the supplier's pending balance.
+        /// Idempotent: PayScrow retries webhooks, and the status sync can race the webhook.
+        /// </summary>
+        private async Task ApplyPaymentConfirmedAsync(Booking booking, decimal? amountPaid, string? reference)
+        {
+            if (BookingPaymentStatusHelper.IsPaid(booking.PaymentStatus)) return;
+
+            booking.PaymentStatus = BookingPaymentStatus.InEscrow;
+            booking.PayscrowStatus = PayscrowTransactionStatus.InProgress;
+            booking.PaidAt = DateTime.UtcNow;
+            booking.AmountPaid = amountPaid ?? booking.TotalAmount;
+            booking.PaymentStatusUpdatedAt = DateTime.UtcNow;
+            // Booking status is not changed here: a paid booking stays Approved until the
+            // supplier dispatches it (DispatchBookingAsync moves it to Active).
+            booking.UpdatedAt = DateTime.UtcNow;
+            _equipment.UpdateBooking(booking);
+
+            var wallet = await GetOrCreateWalletAsync(booking.SupplierId, booking.Currency);
+            wallet.PendingBalance += booking.SupplierPayout;
+            _equipment.UpdateWallet(wallet);
+            await _equipment.AddWalletTransactionAsync(new WalletTransaction
+            {
+                WalletId = wallet.Id,
+                BookingId = booking.Id,
+                Type = "credit",
+                Amount = booking.SupplierPayout,
+                Description = $"Escrow locked for booking {booking.Id}",
+                Reference = reference ?? booking.PayscrowTransactionNumber,
+                Currency = booking.Currency ?? "NGN"
+            });
+        }
+
+        /// <summary>
+        /// Fallback for missed webhooks: asks PayScrow for the transaction status of a booking
+        /// that we still think is unpaid. Returns true when the booking changed (caller saves).
+        /// </summary>
+        private async Task<bool> SyncPaymentStatusFromPayscrowAsync(Booking booking)
+        {
+            if (booking.PaymentStatus != BookingPaymentStatus.AwaitingPayment
+                || string.IsNullOrWhiteSpace(booking.PayscrowTransactionNumber))
+                return false;
+
+            var result = await _payscrow.GetTransactionStatusAsync(booking.PayscrowTransactionNumber);
+            if (!result.Success) return false;
+
+            var status = BookingPaymentStatusHelper.Normalize(result.Status);
+            if (result.InEscrow || result.InDispute || status is "inprogress" or "completed" or "finalized" or "paid")
+            {
+                await ApplyPaymentConfirmedAsync(booking, null, booking.PayscrowTransactionNumber);
+                if (result.InDispute)
+                {
+                    booking.PaymentStatus = BookingPaymentStatus.Disputed;
+                    booking.PaymentStatusUpdatedAt = DateTime.UtcNow;
+                }
+                return true;
+            }
+
+            if (status is "terminated" or "cancelled" or "canceled" or "failed" or "expired")
+            {
+                booking.PaymentStatus = BookingPaymentStatus.Failed;
+                booking.PayscrowStatus = PayscrowTransactionStatus.Terminated;
+                booking.PaymentStatusUpdatedAt = DateTime.UtcNow;
+                _equipment.UpdateBooking(booking);
+                return true;
+            }
+
+            return false;
+        }
+
+        private async Task SyncAwaitingBookingsAsync(Guid? supplierId, string? minerId)
+        {
+            var awaiting = await _equipment.GetBookingsAwaitingPaymentAsync(supplierId, minerId, 10);
+            var changed = false;
+            foreach (var b in awaiting)
+                changed |= await SyncPaymentStatusFromPayscrowAsync(b);
+            if (changed) await _repository.SaveAsync();
+        }
+
+        private async Task<SupplierWallet> GetOrCreateWalletAsync(Guid supplierId, string? currency = null)
+        {
+            var wallet = await _equipment.GetWalletAsync(supplierId);
+            if (wallet is not null) return wallet;
+
+            wallet = new SupplierWallet { SupplierId = supplierId, Currency = currency ?? "NGN" };
+            await _equipment.CreateWalletAsync(wallet);
+            return wallet;
+        }
+
+        /// <summary>
+        /// Pending balance is derived from bookings (unreleased milestones of paid bookings),
+        /// so it stays correct even when a webhook was missed or arrived twice.
+        /// </summary>
+        private async Task<SupplierWallet> GetReconciledWalletAsync(Guid supplierId)
+        {
+            await SyncAwaitingBookingsAsync(supplierId, null);
+
+            var wallet = await GetOrCreateWalletAsync(supplierId);
+            var pending = await _equipment.ComputeSupplierPendingBalanceAsync(supplierId);
+            if (wallet.PendingBalance != pending)
+            {
+                wallet.PendingBalance = pending;
+                _equipment.UpdateWallet(wallet);
+            }
+            await _repository.SaveAsync();
+            return wallet;
         }
 
         public async Task<ApiResponse<PagedResultDto<AssetResponseDto>>> SearchAssetsAsync(string? q, MachineType? machineType, string? location, decimal? maxDailyRate, bool availableOnly, int page, int pageSize)
@@ -1123,6 +1495,7 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
             await _equipment.AddWalletTransactionAsync(new WalletTransaction
             {
                 WalletId = wallet.Id,
+                BookingId = booking.Id,
                 Type = "credit",
                 Amount = amount,
                 Description = $"Milestone {milestoneNumber} released for booking {booking.Id}",
@@ -1145,6 +1518,10 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
                     booking.Milestone3ReleasedAt = DateTime.UtcNow;
                     break;
             }
+
+            if (booking.PaymentStatus is BookingPaymentStatus.InEscrow
+                or BookingPaymentStatus.PartiallyReleased or BookingPaymentStatus.Released)
+                BookingPaymentStatusHelper.SetFromMilestones(booking);
         }
 
         private static SupplierProfileResponseDto MapToSupplierProfileDto(SupplierProfile p) => new()
@@ -1241,11 +1618,18 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
             PlatformFee = b.PlatformFee,
             SupplierPayout = b.SupplierPayout,
             Status = b.Status.ToString(),
-            PaymentLink = b.PayscrowPaymentLink,
+            PaymentLink = BookingPaymentStatusHelper.CanPay(b) ? b.PayscrowPaymentLink : null,
+            CanPay = BookingPaymentStatusHelper.CanPay(b),
             PayscrowTransactionNumber = b.PayscrowTransactionNumber,
             SiteAddress = b.SiteAddress,
             Currency = b.Currency ?? "NGN",
-            CreatedAt = b.CreatedAt
+            CreatedAt = b.CreatedAt,
+            PaymentStatus = b.PaymentStatus.ToString(),
+            PaymentMessage = BookingPaymentStatusHelper.Message(b),
+            IsPaid = BookingPaymentStatusHelper.IsPaid(b.PaymentStatus),
+            AmountPaid = b.AmountPaid,
+            PaidAt = b.PaidAt,
+            FundsFrozen = b.FundsFrozen
         };
 
         private static BookingDetailDto MapToBookingDetailDto(Booking b)
@@ -1266,11 +1650,18 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
                 PlatformFee = b.PlatformFee,
                 SupplierPayout = b.SupplierPayout,
                 Status = b.Status.ToString(),
-                PaymentLink = b.PayscrowPaymentLink,
+                PaymentLink = BookingPaymentStatusHelper.CanPay(b) ? b.PayscrowPaymentLink : null,
+                CanPay = BookingPaymentStatusHelper.CanPay(b),
                 PayscrowTransactionNumber = b.PayscrowTransactionNumber,
                 SiteAddress = b.SiteAddress,
                 Currency = b.Currency ?? "NGN",
                 CreatedAt = b.CreatedAt,
+                PaymentStatus = b.PaymentStatus.ToString(),
+                PaymentMessage = BookingPaymentStatusHelper.Message(b),
+                IsPaid = BookingPaymentStatusHelper.IsPaid(b.PaymentStatus),
+                AmountPaid = b.AmountPaid,
+                PaidAt = b.PaidAt,
+                FundsFrozen = b.FundsFrozen,
                 LogisticsStatus = b.LogisticsStatus.ToString(),
                 GitInsuranceActive = b.GitInsuranceActive,
                 InsurancePolicyNumber = b.InsurancePolicyNumber,
@@ -1324,6 +1715,16 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
             booking.FundsFrozen = false;
             booking.FundsFrozenAt = null;
             booking.FundsFrozenReason = null;
+            if (booking.PaymentStatus == BookingPaymentStatus.RefundPending)
+            {
+                // Admin processed the buyer refund on PayScrow, then released the hold.
+                booking.PaymentStatus = BookingPaymentStatus.Refunded;
+                booking.PaymentStatusUpdatedAt = DateTime.UtcNow;
+            }
+            else if (booking.PaymentStatus == BookingPaymentStatus.Disputed)
+            {
+                BookingPaymentStatusHelper.SetFromMilestones(booking);
+            }
             _equipment.UpdateBooking(booking);
             await _repository.SaveAsync();
             return ApiResponse<string>.Ok("Funds released. The vendor can withdraw them again.");
@@ -1342,6 +1743,9 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
 
             dispute.Status = favorVendor ? DisputeStatus.ResolvedVendor : DisputeStatus.ResolvedBuyer;
             dispute.Resolution = adminNote;
+            dispute.ResolvedById = adminId;
+            dispute.ResolvedAt = DateTime.UtcNow;
+            dispute.UpdatedAt = DateTime.UtcNow;
             _equipment.UpdateBookingDispute(dispute);
 
             var booking = dispute.Booking;
@@ -1350,6 +1754,14 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
                 booking.FundsFrozen = false;
                 booking.FundsFrozenAt = null;
                 booking.FundsFrozenReason = null;
+                if (BookingPaymentStatusHelper.IsPaid(booking.PaymentStatus))
+                    BookingPaymentStatusHelper.SetFromMilestones(booking);
+                _equipment.UpdateBooking(booking);
+            }
+            else if (BookingPaymentStatusHelper.IsPaid(booking.PaymentStatus))
+            {
+                booking.PaymentStatus = BookingPaymentStatus.RefundPending;
+                booking.PaymentStatusUpdatedAt = DateTime.UtcNow;
                 _equipment.UpdateBooking(booking);
             }
             await _repository.SaveAsync();
@@ -1379,6 +1791,7 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
             Description = d.Description,
             Status = d.Status.ToString(),
             Resolution = d.Resolution,
+            ResolvedAt = d.ResolvedAt,
             CreatedAt = d.CreatedAt
         };
 
