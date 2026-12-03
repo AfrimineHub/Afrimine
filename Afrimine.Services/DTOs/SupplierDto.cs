@@ -291,6 +291,9 @@ namespace Afrimine.Services.DTOs
             public decimal? AmountPaid { get; set; }
             public DateTime? PaidAt { get; set; }
             public bool FundsFrozen { get; set; }
+
+            // First milestone not yet released; null once all three are released
+            public NextMilestoneDto? NextMilestone { get; set; }
         }
 
         public class BookingPaymentStatusDto
@@ -330,6 +333,13 @@ namespace Afrimine.Services.DTOs
             public string Status { get; set; } = string.Empty;
             public DateTime? ReleasedAt { get; set; }
             public string Description { get; set; } = string.Empty;
+        }
+
+        public class NextMilestoneDto : MilestoneDto
+        {
+            public int Number { get; set; }               // 1, 2 or 3
+            public string ReleasedBy { get; set; } = string.Empty;   // the action that releases it
+            public DateTime? ExpectedOn { get; set; }     // earliest date it can release; null for site arrival
         }
 
         public class PaymentBreakdownDto

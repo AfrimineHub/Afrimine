@@ -1629,8 +1629,37 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
             IsPaid = BookingPaymentStatusHelper.IsPaid(b.PaymentStatus),
             AmountPaid = b.AmountPaid,
             PaidAt = b.PaidAt,
-            FundsFrozen = b.FundsFrozen
+            FundsFrozen = b.FundsFrozen,
+            NextMilestone = BuildNextMilestone(b)
         };
+
+        private static NextMilestoneDto? BuildNextMilestone(Booking b)
+        {
+            if (b.Milestone1Status != MilestoneStatus.Released)
+                return new NextMilestoneDto
+                {
+                    Number = 1, Name = "Site Arrival (20%)", Amount = b.Milestone1Amount,
+                    Status = b.Milestone1Status.ToString(), ReleasedBy = "site-arrival",
+                    Description = "Released on site arrival"
+                };
+            if (b.Milestone2Status != MilestoneStatus.Released)
+                return new NextMilestoneDto
+                {
+                    Number = 2, Name = "Mid-Term (40%)", Amount = b.Milestone2Amount,
+                    Status = b.Milestone2Status.ToString(), ReleasedBy = "daily-check",
+                    ExpectedOn = b.StartDate.Date.AddDays(4),   // day 5 of the lease (see SubmitDailyCheckAsync)
+                    Description = "Released on Day 5"
+                };
+            if (b.Milestone3Status != MilestoneStatus.Released)
+                return new NextMilestoneDto
+                {
+                    Number = 3, Name = "Completion (40%)", Amount = b.Milestone3Amount,
+                    Status = b.Milestone3Status.ToString(), ReleasedBy = "return-clearance",
+                    ExpectedOn = b.EndDate,
+                    Description = "Released on return clearance"
+                };
+            return null;
+        }
 
         private static BookingDetailDto MapToBookingDetailDto(Booking b)
         {
@@ -1662,6 +1691,7 @@ Guid supplierId, Guid bookingId, DailyCheckDto request)
                 AmountPaid = b.AmountPaid,
                 PaidAt = b.PaidAt,
                 FundsFrozen = b.FundsFrozen,
+                NextMilestone = BuildNextMilestone(b),
                 LogisticsStatus = b.LogisticsStatus.ToString(),
                 GitInsuranceActive = b.GitInsuranceActive,
                 InsurancePolicyNumber = b.InsurancePolicyNumber,
