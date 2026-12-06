@@ -282,6 +282,37 @@ namespace Afrimine.Services.DTOs
             public string? SiteAddress { get; set; }
             public string Currency { get; set; } = "NGN";
             public DateTime CreatedAt { get; set; }
+
+            // Payment state — drives which screen/message the frontend shows
+            public string PaymentStatus { get; set; } = string.Empty;
+            public string PaymentMessage { get; set; } = string.Empty;
+            public bool IsPaid { get; set; }
+            public bool CanPay { get; set; }   // supplier approved, unpaid, payment link available
+            public decimal? AmountPaid { get; set; }
+            public DateTime? PaidAt { get; set; }
+            public bool FundsFrozen { get; set; }
+
+            // First milestone not yet released; null once all three are released
+            public NextMilestoneDto? NextMilestone { get; set; }
+        }
+
+        public class BookingPaymentStatusDto
+        {
+            public Guid BookingId { get; set; }
+            public string PaymentStatus { get; set; } = string.Empty;
+            public string PaymentMessage { get; set; } = string.Empty;
+            public bool IsPaid { get; set; }
+            public bool CanPay { get; set; }   // supplier approved, unpaid, payment link available
+            public string BookingStatus { get; set; } = string.Empty;
+            public string PayscrowStatus { get; set; } = string.Empty;
+            public string? PayscrowTransactionNumber { get; set; }
+            public string? PaymentLink { get; set; }
+            public decimal TotalAmount { get; set; }
+            public decimal? AmountPaid { get; set; }
+            public DateTime? PaidAt { get; set; }
+            public bool FundsFrozen { get; set; }
+            public string Currency { get; set; } = "NGN";
+            public DateTime? UpdatedAt { get; set; }
         }
 
         public class BookingDetailDto : BookingResponseDto
@@ -302,6 +333,13 @@ namespace Afrimine.Services.DTOs
             public string Status { get; set; } = string.Empty;
             public DateTime? ReleasedAt { get; set; }
             public string Description { get; set; } = string.Empty;
+        }
+
+        public class NextMilestoneDto : MilestoneDto
+        {
+            public int Number { get; set; }               // 1, 2 or 3
+            public string ReleasedBy { get; set; } = string.Empty;   // the action that releases it
+            public DateTime? ExpectedOn { get; set; }     // earliest date it can release; null for site arrival
         }
 
         public class PaymentBreakdownDto
@@ -372,6 +410,7 @@ namespace Afrimine.Services.DTOs
             public string Description { get; set; } = string.Empty;
             public string Status { get; set; } = string.Empty;
             public string? Resolution { get; set; }
+            public DateTime? ResolvedAt { get; set; }
             public DateTime CreatedAt { get; set; }
         }
 
@@ -383,11 +422,28 @@ namespace Afrimine.Services.DTOs
             public string Currency { get; set; } = "NGN";
         }
 
+        public class WithdrawalOtpRequestDto
+        {
+            [Required]
+            public decimal Amount { get; set; }
+            public string Currency { get; set; } = "NGN";
+        }
+
+        public class WithdrawalOtpResponseDto
+        {
+            public string SentTo { get; set; } = string.Empty;   // masked email
+            public DateTime ExpiresAt { get; set; }
+        }
+
         public class WithdrawalRequestDto
         {
             [Required]
             public decimal Amount { get; set; }
             public string Currency { get; set; } = "NGN";
+
+            /// <summary>6-digit code emailed by POST wallet/withdrawal/otp.</summary>
+            [Required]
+            public string Otp { get; set; } = string.Empty;
         }
 
         public class WalletTransactionDto

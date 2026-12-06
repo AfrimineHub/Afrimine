@@ -23,7 +23,7 @@ namespace Afrimine.Api.Controllers.V1
         /// PayScrow calls this endpoint automatically when a buyer completes payment.
         ///
         /// **What happens on receipt:**
-        /// 1. Booking status → `Active`
+        /// 1. Booking paymentStatus → `InEscrow` (booking status stays `Approved` until dispatch)
         /// 2. Supplier pending wallet balance credited
         /// 3. PayScrow `transactionId` stored for escrow code release later
         ///
