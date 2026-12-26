@@ -47,7 +47,7 @@ namespace Afrimine.Services.BL.Interfaces
         Task<ApiResponse<LogisticsStatusDto>> GetLogisticsStatusAsync(Guid bookingId);
         Task<ApiResponse<TrackingDto>> GetTrackingAsync(Guid bookingId);
         Task<ApiResponse<string>> TriggerInsuranceAsync(Guid supplierId, Guid bookingId, string type);
-        Task<ApiResponse<string>> SiteArrivalSignOffAsync(Guid supplierId, Guid bookingId);
+        Task<ApiResponse<string>> SiteArrivalSignOffAsync(string buyerId, Guid bookingId);
         Task<ApiResponse<string>> SubmitDailyCheckAsync(Guid supplierId, Guid bookingId, DailyCheckDto request);
         Task<ApiResponse<IEnumerable<MilestoneDto>>> GetMilestonesAsync(Guid bookingId);
         Task<ApiResponse<string>> ReturnClearanceAsync(string userId, Guid bookingId);

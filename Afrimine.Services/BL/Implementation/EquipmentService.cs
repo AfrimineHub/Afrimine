@@ -769,13 +769,14 @@ namespace Afrimine.Services.BL.Implementation
             return ApiResponse<string>.Ok($"{type.ToUpper()} Insurance activated.");
         }
 
-        public async Task<ApiResponse<string>> SiteArrivalSignOffAsync(Guid supplierId, Guid bookingId)
+        public async Task<ApiResponse<string>> SiteArrivalSignOffAsync(string buyerId, Guid bookingId)
         {
             var booking = await _equipment.GetBookingDetailAsync(bookingId);
             if (booking is null) return ApiResponse<string>.Fail("Booking not found.", 404);
 
-            if (booking.SupplierId != supplierId)
-                return ApiResponse<string>.Fail("Access denied.", 403);
+            // Only the buyer (miner) on this booking can confirm site arrival.
+            if (!string.Equals(booking.MinerId, buyerId, StringComparison.OrdinalIgnoreCase))
+                return ApiResponse<string>.Fail("Only the buyer on this booking can confirm site arrival.", 403);
             if (await RequirePaidAsync(booking, "confirm site arrival") is { } unpaid) return unpaid;
             if (booking.Milestone1Status == MilestoneStatus.Released)
                 return ApiResponse<string>.Fail("Site arrival was already confirmed; Milestone 1 has been released.", 409);
