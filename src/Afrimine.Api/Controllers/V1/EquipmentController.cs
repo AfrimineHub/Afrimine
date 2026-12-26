@@ -939,9 +939,9 @@ namespace Afrimine.Api.Controllers.V1
 
         // ── Milestones & Sign-off ──────────────────────────────────────────────
 
-        /// <summary>Driver/Site sign-off — confirm machine arrived at mining coordinates (Vendor and Buyer)</summary>
+        /// <summary>Site sign-off — buyer confirms machine arrived at mining coordinates (Buyer only)</summary>
         /// <remarks>
-        /// Both the supplier driver and the buyer can confirm site arrival.
+        /// Only the buyer (miner) who made the booking can confirm site arrival.
         /// This is the physical sign-off that the machine has reached the mining site.
         ///
         /// **Triggers Milestone 1 — releases 20% of supplier payout:**
@@ -950,7 +950,7 @@ namespace Afrimine.Api.Controllers.V1
         ///
         /// **Example:** For a ₦1,000,000 total booking → supplier payout = ₦850,000 → Milestone 1 = ₦170,000 released
         /// </remarks>
-        [Authorize(Roles = Roles.VendorAndBuyer)]
+        [Authorize(Roles = Roles.Buyer)]
         [HttpPost("bookings/{bookingId:guid}/site-arrival")]
         [ProducesResponseType(typeof(ApiResponse<string>), StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -961,8 +961,7 @@ namespace Afrimine.Api.Controllers.V1
         {
             var userId = HttpContext.User.GetLoggedInUserId();
             if (string.IsNullOrWhiteSpace(userId)) return Unauthorized();
-            var supplierId = Guid.Parse(userId);
-            var response = await _service.Equipment.SiteArrivalSignOffAsync(supplierId, bookingId);
+            var response = await _service.Equipment.SiteArrivalSignOffAsync(userId, bookingId);
             return StatusCode(response.StatusCode, response);
         }
 
